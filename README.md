@@ -1,8 +1,8 @@
 # 漫哚内网工具
 
-一个给 Codex 用的 Skill。安装后可以让 Agent 使用你的内网 TTS 服务生成配音，或把打包好的 Blender 场景发到内网渲染农场，等待并下载 PNG。
+一个给 Codex 用的 Skill。安装后可以让 Agent 使用你的内网 TTS 服务生成配音，或把打包好的 Blender 场景镜头发到内网渲染农场，单进程连渲并下载 PNG 序列 ZIP。
 
-> 帮我用默认音色把旁白.txt 合成旁白.mp3，再用 Cycles 渲染片头.blend 的第 12 帧，采样 64，输出 1920×1080 的透明 PNG。
+> 帮我用默认音色把旁白.txt 合成旁白.mp3，再用 EEVEE 整镜头渲染 EP02_S08.blend，采样 24，输出 1080×1920，下载 ZIP 并解压到 frames 目录。
 
 ## 安装
 
@@ -38,7 +38,7 @@ Agent 请先阅读 [SKILL.md](skills/manduo-lan/SKILL.md)，用 `voices` 和 `mo
 
 - `tts.url` 和 `render.url` 填服务根地址。仅接受私网或回环 IPv4，绕过系统代理，不跟随重定向。支持本项目约定的免 API Key 服务。
 - `tts.voice_id` 填音色 ID 或名称，`model_id` 填模型 ID，`language_code` 留空表示自动检测。V4 Exp 对应 `eleven_v4_exp_baseref_pi`，支持 `stability` 和 `similarity_boost`。经典模型额外支持 `speed`、`style` 和 `use_speaker_boost`。
-- `render` 默认值为 `gpu=auto`、`engine=cycles`、`frame=1`、`samples=32`。可改用 LOCAL、L4 或 T4，支持 Cycles、EEVEE、Workbench。宽高须同时指定。
+- `render` 默认值为 `gpu=auto`、`engine=cycles`、`samples=32`，默认整镜头连渲（`all_frames=true`，打包输出 `.zip`，**不支持单帧提交**）。可改用 LOCAL、L4、T4、G4、A100 或 H100，支持 Cycles、EEVEE、Workbench。宽高须同时指定；如需指定帧段，须同时传 `--frame` 与 `--frame-end`。
 - 直连内网仅表示客户端的连接方式。合成服务可能向 ElevenLabs 发送文本，农场可能向云端 GPU 发送场景。只向可信服务提交可共享的内容。
 
 ## 命令行小测试
@@ -51,14 +51,14 @@ python3 "$M" doctor
 python3 "$M" tts --text "欢迎使用漫哚" -o test.mp3 --dry-run
 ```
 
-下面的命令会实际使用服务。请按所选格式调整音频后缀。渲染前请将外部资源打包进 .blend，每次渲染一帧。
+下面的命令会实际使用服务。请按所选格式调整音频后缀。渲染前请将外部资源打包进 `.blend`；**不支持单帧提交**，每个镜头一次提交、单机同进程连渲全部帧并打包为 `.zip` 返回。
 
 ```sh
 python3 "$M" tts --file 旁白.txt -o 旁白.mp3
-python3 "$M" render 场景.blend --engine cycles --samples 64 --transparent -o 结果.png
+python3 "$M" render EP02_S08.blend --engine eevee --samples 24 -o EP02_S08.zip --extract-dir EP02_S08_frames
 ```
 
-耗时渲染可用 `--no-wait` 替代 `-o 结果.png`，记录任务 ID。连接中断先用 `jobs` 查询，再执行 `result ID --wait 1800 -o 结果.png`，避免重复提交。更多选项见 `tts --help` 和 `render --help`。
+多镜头并行渲染可用 `--no-wait` 替代 `-o EP02_S08.zip`，一次把多个镜头都提交给多台节点并行跑，记录各自的任务 ID；之后用 `result ID --wait 3600 -o EP02_S08.zip --extract-dir EP02_S08_frames` 下载并解压。连接中断先用 `jobs` 查询，避免重复提交。更多选项见 `tts --help` 和 `render --help`。
 
 ## 服务接口与测试
 

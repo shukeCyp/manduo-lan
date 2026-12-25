@@ -1,6 +1,7 @@
 """离线端到端测试。所有请求均发往临时回环服务器。"""
 
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -15,6 +17,17 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "eleven_v4_exp_baseref_pi"
 PNG = b"\x89PNG\r\n\x1a\nfixture"
+
+
+def make_zip():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.png", PNG)
+        zf.writestr("0002.png", PNG + b"2")
+    return buf.getvalue()
+
+
+ZIP = make_zip()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,12 +55,12 @@ class Handler(BaseHTTPRequestHandler):
             },
             "/v1/check": {"ok": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()},
             "/v1/jobs": {"id": "job-1"} if body else [{"id": "job-1"}],
-            "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "T4", "result_bytes": len(PNG)},
+            "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "T4", "result_bytes": len(self.server.zip_data)},
         }
         if url.path == "/api/tts":
             content, kind = b"ID3fixture", "audio/mpeg"
         elif url.path == "/v1/jobs/job-1/result":
-            content, kind = self.server.png, "image/png"
+            content, kind = self.server.zip_data, "application/octet-stream"
         elif url.path in routes:
             content, kind = json.dumps(routes[url.path]).encode(), "application/json"
         else:
@@ -81,7 +94,7 @@ class ClientTests(unittest.TestCase):
         self.home = Path(temp.name)
         self.script = self.home / "codex/skills/manduo-lan/scripts/manduo.py"
         self.config = self.home / ".config/manduo-lan/config.json"
-        self.server.png = PNG
+        self.server.zip_data = ZIP
         self.call(
             "--tts-url",
             self.url + "/docs",
@@ -139,6 +152,12 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(self.server.calls), 1)
 
     def test_render(self):
+        # Even if legacy config.json still has "frame": 1, default render submits whole-shot all_frames=true.
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        cfg["render"]["frame"] = 1
+        self.config.write_text(json.dumps(cfg), encoding="utf-8")
+
+        out_dir = self.home / "frames"
         self.call(
             "render",
             "测试.blend",
@@ -149,26 +168,45 @@ class ClientTests(unittest.TestCase):
             "--denoise",
             "--no-transparent",
             "-o",
-            "render.png",
+            "render.zip",
+            "--extract-dir",
+            str(out_dir),
         )
-        self.assertEqual((self.home / "render.png").read_bytes(), PNG)
+        self.assertEqual((self.home / "render.zip").read_bytes(), ZIP)
+        self.assertEqual((out_dir / "0001.png").read_bytes(), PNG)
+        self.assertEqual((out_dir / "0002.png").read_bytes(), PNG + b"2")
         _, path, params, body = self.server.calls[1]
         self.assertEqual((path, body), ("/v1/jobs", b"BLENDER-test"))
         self.assertEqual(params["name"], ["测试.blend"])
+        self.assertEqual(params["all_frames"], ["true"])
+        self.assertNotIn("frame", params)
         self.assertEqual(params["transparent"], ["false"])
         self.assertEqual(params["denoise"], ["true"])
         self.assertEqual(json.loads(self.call("jobs")), [{"id": "job-1"}])
 
+        # Frame-range rendering requires both --frame and --frame-end
+        self.call("render", "测试.blend", "--frame", "1", "--frame-end", "10", "--frame-step", "2", "--no-wait")
+        _, _, range_params, _ = self.server.calls[-1]
+        self.assertEqual(range_params["frame"], ["1"])
+        self.assertEqual(range_params["frame_end"], ["10"])
+        self.assertEqual(range_params["frame_step"], ["2"])
+        self.assertNotIn("all_frames", range_params)
+
     def test_recovery(self):
         self.call("render", "测试.blend", "--no-wait")
-        self.server.png = PNG[:-1]
-        self.call("result", "job-1", "-o", "a.png", fail=True)
-        self.assertFalse((self.home / "a.png").exists())
-        self.server.png = PNG
-        self.call("result", "job-1", "-o", "a.png")
+        self.server.zip_data = b"not-a-zip"
+        self.call("result", "job-1", "-o", "a.zip", fail=True)
+        self.assertFalse((self.home / "a.zip").exists())
+        self.server.zip_data = ZIP
+        self.call("result", "job-1", "-o", "a.zip")
         self.assertEqual(sum(c[0] == "POST" for c in self.server.calls), 1)
 
     def test_validation(self):
+        # Single-frame submission and .png output are rejected before calling server
+        self.call("render", "测试.blend", "--frame", "3", "--no-wait", fail=True)
+        self.call("render", "测试.blend", "--frame-end", "10", "--no-wait", fail=True)
+        self.call("render", "测试.blend", "--frame", "10", "--frame-end", "5", "--no-wait", fail=True)
+        self.call("render", "测试.blend", "-o", "single.png", fail=True)
         self.call("render", "测试.blend", "--width", "22", "--no-wait", fail=True)
         self.call("render", "测试.blend", "--engine", "eevee", "--denoise", "--no-wait", fail=True)
         self.call("models", "--tts-url", "http://203.0.113.1", fail=True)
@@ -192,8 +230,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(cfg["render"]["url"], self.url)
 
     def test_local_gpu_and_default_model(self):
-        self.call("render", "测试.blend", "--gpu", "LOCAL", "-o", "local.png")
-        self.assertEqual((self.home / "local.png").read_bytes(), PNG)
+        self.call("render", "测试.blend", "--gpu", "LOCAL", "-o", "local.zip")
+        self.assertEqual((self.home / "local.zip").read_bytes(), ZIP)
         self.config.unlink()
         self.call(
             "--non-interactive",

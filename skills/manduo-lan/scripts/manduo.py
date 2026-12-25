@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -27,7 +28,8 @@ VOICE_DEFAULTS = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
-RENDER_DEFAULTS = {"engine": "cycles", "gpu": "auto", "frame": 1, "samples": 32}
+RENDER_DEFAULTS = {"engine": "cycles", "gpu": "auto", "samples": 32}
+GPU_CHOICES = ("auto", "LOCAL", "L4", "T4", "G4", "A100", "H100")
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
 ERRORS = (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, RuntimeError)
 
@@ -101,9 +103,10 @@ def destination(path, ext):
 def download(target, expected=None):
     def write(response):
         kind = response.headers.get_content_type()
-        png = target.suffix.lower() == ".png"
+        is_zip = target.suffix.lower() == ".zip"
         check(
-            kind == "application/octet-stream" or (kind == "image/png" if png else kind.startswith("audio/")),
+            kind == "application/octet-stream"
+            or (kind == "application/zip" if is_zip else kind.startswith("audio/")),
             f"返回类型异常 {kind}",
         )
         length = response.getheader("Content-Length")
@@ -111,8 +114,8 @@ def download(target, expected=None):
             try:
                 first = response.read(65536)
                 check(first, "输出为空")
-                if png:
-                    check(first.startswith(b"\x89PNG\r\n\x1a\n"), "结果不是 PNG")
+                if is_zip:
+                    check(first.startswith(b"PK\x03\x04"), "结果不是 ZIP 序列包")
                 if target.suffix.lower() == ".mp3":
                     check(
                         first.startswith(b"ID3")
@@ -133,6 +136,28 @@ def download(target, expected=None):
         return {"path": str(target), "bytes": size}
 
     return write
+
+
+def extract_frames(zip_path, folder):
+    dest = Path(folder).expanduser().absolute()
+    dest.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            name = Path(member.filename).name
+            check(
+                name == member.filename and name.lower().endswith(".png") and "/" not in name and "\\" not in name,
+                f"压缩包内存在非法条目 {member.filename}",
+            )
+            out = dest / name
+            check(not out.exists() and not out.is_symlink(), f"解压目标已存在，请换目录 {out}")
+            with zf.open(member) as src, out.open("xb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    dst.write(chunk)
+            count += 1
+    return {"extract_dir": str(dest), "frames": count}
 
 
 def settings():
@@ -338,18 +363,33 @@ def speak(args, opts):
 
 
 def render_params(args, opts):
+    # Ignore legacy single-frame "frame" defaults from older config.json files.
+    clean_opts = {k: v for k, v in opts.items() if k not in ("url", "frame", "frame_end", "frame_step", "all_frames")}
     params = override(
         RENDER_DEFAULTS
-        | {k: None for k in ("width", "height", "scale", "transparent", "camera", "seed", "denoise")}
-        | opts,
+        | {
+            k: None
+            for k in ("width", "height", "scale", "transparent", "camera", "seed", "denoise", "frame", "frame_end", "frame_step")
+        }
+        | clean_opts,
         args,
     )
     params = {k: v for k, v in params.items() if k != "url" and v is not None}
-    check(params["gpu"] in ("auto", "LOCAL", "L4", "T4"), "GPU 应为 auto、LOCAL、L4 或 T4")
+    check(params["gpu"] in GPU_CHOICES, f"GPU 应为 {'、'.join(GPU_CHOICES)}")
     check(params["engine"] in ("cycles", "eevee", "workbench"), "不支持的渲染引擎")
     check(("width" in params) == ("height" in params), "请同时指定宽度和高度")
+    has_start = "frame" in params
+    has_end = "frame_end" in params
+    check(
+        has_start == has_end,
+        "已关闭单帧渲染：请省略 --frame 默认整镜头连渲，或同时指定 --frame 与 --frame-end 连渲帧段",
+    )
+    if not has_end:
+        params["all_frames"] = "true"
     for key, lo, hi in (
         ("frame", 1, 1048574),
+        ("frame_end", 1, 1048574),
+        ("frame_step", 1, 100),
         ("samples", 1, 4096),
         ("width", 16, 8192),
         ("height", 16, 8192),
@@ -358,6 +398,10 @@ def render_params(args, opts):
     ):
         if key in params:
             check(type(params[key]) is int and lo <= params[key] <= hi, f"{key} 范围为 {lo}–{hi}")
+    if has_end:
+        check(params["frame_end"] >= params["frame"], "结束帧 --frame-end 不能小于起始帧 --frame")
+        step = params.get("frame_step", 1)
+        check(((params["frame_end"] - params["frame"]) // step) + 1 <= 5000, "单次连渲最多支持 5000 帧")
     if "width" in params:
         check(
             params["width"] * params["height"] * params.get("scale", 100) ** 2 <= 8192**2 * 10000,
@@ -403,10 +447,11 @@ def jobs(args, opts):
     if args.command == "jobs":
         return show(request(url, "/v1/jobs?limit=50"))
     if args.command == "render":
-        check(args.no_wait or args.output, "请提供 -o 结果.png 或指定 --no-wait")
+        check(args.no_wait or args.output, "请提供 -o 镜头结果.zip 或指定 --no-wait")
         check(not (args.no_wait and args.output), "--no-wait 时请在下载阶段指定输出路径")
+        check(not (args.no_wait and args.extract_dir), "--no-wait 时请在 result 阶段指定 --extract-dir")
         if args.output:
-            destination(args.output, "png")
+            destination(args.output, "zip")
         job_id = submit(args, opts)
         if args.no_wait:
             return
@@ -418,14 +463,16 @@ def jobs(args, opts):
         return show(request(url, path, method="DELETE"))
     if args.command == "status":
         return show(request(url, path))
-    target = destination(args.output, "png")
+    target = destination(args.output, "zip")
     deadline = time.monotonic() + args.wait
     step = 1
     while True:
         job = request(url, path)
         state = job["status"]
         if state == "succeeded":
-            receipt = request(url, path + "/result", timeout=300, save=download(target, job["result_bytes"]))
+            receipt = request(url, path + "/result", timeout=600, save=download(target, job["result_bytes"]))
+            if args.extract_dir:
+                receipt.update(extract_frames(target, args.extract_dir))
             return show(dict(receipt, id=job_id, assigned_gpu=job.get("assigned_gpu")))
         check(state in ("queued", "running"), f"{job_id} {state} {job.get('error', '')}")
         remaining = deadline - time.monotonic()
@@ -473,17 +520,22 @@ def main(argv=None):
         sub.add_argument("id")
         if name == "result":
             sub.add_argument("-o", "--output", required=True)
+            sub.add_argument("--extract-dir", help="下载 ZIP 后自动解压 PNG 序列到此目录")
             sub.add_argument("--wait", type=int, default=0)
-    render = commands.add_parser("render", help="提交单帧 Blender 渲染")
+    render = commands.add_parser("render", help="提交整镜头 / 帧段 Blender 连渲任务（输出 ZIP，不支持单帧）")
     render.add_argument("scene")
-    render.add_argument("-o", "--output")
-    render.add_argument("--wait", type=int, default=1800)
+    render.add_argument("-o", "--output", help="输出 ZIP 路径（例 shot.zip）")
+    render.add_argument("--extract-dir", help="下载 ZIP 后自动解压 PNG 序列到此目录")
+    render.add_argument("--wait", type=int, default=3600)
     render.add_argument("--no-wait", action="store_true")
     render.add_argument("--queue", action="store_true")
-    render.add_argument("--gpu", choices=("auto", "LOCAL", "T4", "L4"))
+    render.add_argument("--gpu", choices=GPU_CHOICES)
     render.add_argument("--engine", choices=("cycles", "eevee", "workbench"))
     render.add_argument("--camera")
-    for name in ("frame", "samples", "width", "height", "scale", "seed"):
+    render.add_argument("--frame", type=int, help="连渲起始帧（必须与 --frame-end 同时使用；省略则整镜头连渲）")
+    render.add_argument("--frame-end", type=int, help="连渲结束帧（必须与 --frame 同时使用）")
+    render.add_argument("--frame-step", type=int, help="连渲步长（1–100，默认 1）")
+    for name in ("samples", "width", "height", "scale", "seed"):
         render.add_argument("--" + name, type=int)
     for name in ("denoise", "transparent"):
         render.add_argument("--" + name, action=argparse.BooleanOptionalAction)

@@ -22,10 +22,15 @@ description: 漫哚内网工具。用户提到漫哚、内网 TTS、ElevenLabs �
 - V4 对应 `eleven_v4_exp_baseref_pi`，支持稳定度和 `--similarity-boost`（均为 0–1）。V3 仅调稳定度。经典模型还支持 `--speed`（0.7–1.2）、`--style`（0–1）和 `--speaker-boost` 或 `--no-speaker-boost`。不擅自切换模型或重试可能扣费的请求。
 - 返回实际保存位置和字节数。只有明确要求试听、生成或试渲时才调用消耗额度的功能。
 
-## Blender 单帧渲染
+## Blender 镜头任务渲染（严禁单帧渲染）
 
-1. 用 `M pool` 查看在线节点。只提交用户指定且可信、已打包外部资源的 .blend（最多 1 GiB）。兼容 Blender 5.2.4，禁用自动脚本、合成器、序列编辑器、多视图和 Freestyle。无匹配显卡时请用户在主机手动开机，仅明确要求排队时加 `--queue`。
-2. 使用 `M render "/项目/场景.blend" --engine cycles --gpu auto --frame 1 --samples 32 -o "/项目/结果.png"`。省略参数沿用配置。可选 LOCAL、L4、T4，支持 cycles、eevee、workbench。可传 `--width 1920 --height 1080 --scale 100 --camera Camera --transparent`。只有 Cycles 支持 `--denoise` 和 `--seed`。布尔参数可加 no- 前缀关闭。
-3. 记录返回的任务 ID。默认每 4 秒查询，最多等待 1800 秒。耗时任务可用 `--no-wait` 代替 -o 后立即返回。用 `M status ID` 检查，再用 `M result ID --wait 1800 -o "/项目/结果.png"` 恢复等待并下载。输出为 PNG，服务保留 72 小时。
-4. 上传超时先查 `M jobs`，避免重复提交。失败时报告服务的 error，不自行改引擎。仅在用户明确指定要取消的任务时执行 `M cancel ID`。共享队列中可能有其他电脑的任务。
-5. 成功后报告保存路径、字节数、实际显卡和任务 ID。已有文件不会覆盖。
+> **重要规则：严禁单帧渲染，严禁写循环逐帧提交！** 渲染农场已关闭单帧模式，只传单帧会直接报错（HTTP 422）。每个 `.blend` 场景镜头必须作为 **1 个完整镜头任务** 一次提交，由单台 GPU 节点在同一个 Blender 进程内连渲全部帧并打包 `.zip` 返回；多个镜头直接并发提交多个镜头任务，多台节点会自动并行处理不同镜头。
+
+1. 用 `M pool` 查看在线节点。只提交用户指定且可信、已打包外部资源的 `.blend`（最多 1 GiB）。兼容 Blender 5.2.4，禁用自动脚本、合成器、序列编辑器、多视图和 Freestyle。无匹配显卡时请用户在主机手动开机，仅明确要求排队时加 `--queue`。
+2. **默认整镜头连渲**（推荐，按 `.blend` 场景自带起止帧在单进程内一次渲完）：
+   `M render "/项目/EP02_S08.blend" --engine eevee --gpu auto --samples 24 --width 1080 --height 1920 -o "/项目/EP02_S08.zip" --extract-dir "/项目/EP02_S08_frames"`
+   - 如只需渲染指定帧段，**必须同时传 `--frame` 和 `--frame-end`**（可选 `--frame-step`），例如 `--frame 1 --frame-end 150`。**禁止单独传 `--frame`**。
+   - 省略参数沿用配置。可选 `auto`、`LOCAL`、`L4`、`T4`、`G4`、`A100`、`H100`，支持 `cycles`、`eevee`、`workbench`。可传 `--width 1920 --height 1080 --scale 100 --camera Camera --transparent`。只有 Cycles 支持 `--denoise` 和 `--seed`。布尔参数可加 `no-` 前缀关闭。
+3. **多镜头并行提交（推荐）**：有多个 `.blend` 镜头时，先逐个用 `--no-wait` 提交全部镜头（记下每个镜头返回的任务 ID），让多台 GPU 节点同时各跑一个镜头，再用 `M status ID` 跟踪进度，完成后用 `M result ID --wait 3600 -o "/项目/镜头.zip" --extract-dir "/项目/镜头_frames"` 下载并解压 PNG 序列（`0001.png`、`0002.png`…）。默认每 4 秒轮询，最多等待 3600 秒；服务端结果保留 72 小时。
+4. 上传超时先查 `M jobs`，避免重复提交。失败时报告服务的 `error`，不自行改引擎。仅在用户明确指定要取消的任务时执行 `M cancel ID`。共享队列中可能有其他电脑的任务。
+5. 成功后报告 ZIP 保存路径（及解压目录/帧数）、字节数、实际显卡和任务 ID。已有文件不会覆盖。
