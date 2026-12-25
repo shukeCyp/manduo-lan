@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.zip
+.DS_Store
+*.local.json
+config.json
+.env*
+.venv/
+.ruff_cache/
+.pytest_cache/
+*.mp3
+*.blend
+*.png

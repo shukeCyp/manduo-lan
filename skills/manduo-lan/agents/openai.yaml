@@ -1,0 +1,4 @@
+interface:
+  display_name: "漫哚内网工具"
+  short_description: "通过内网生成配音并提交、查询和下载 Blender 渲染任务"
+  default_prompt: "请用 $manduo-lan 检查内网配音和渲染服务，按我的要求生成配音或渲染 Blender 场景。"
