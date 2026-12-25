@@ -9,11 +9,11 @@ description: 漫哚内网工具。用户提到漫哚、内网 TTS、ElevenLabs �
 
 ## 首次安装和设置
 
-- 固定配置为 `~/.config/manduo-lan/config.json`，Windows 为 `%USERPROFILE%\.config\manduo-lan\config.json`，UTF-8。两个服务都使用内网 IPv4 直连，无需 API Key。只使用用户指定且可信的服务。文本可能转到 ElevenLabs，场景可能传到远程 GPU。
-- 若没有配置，先从用户提供的链接或安装包的 `lan.local.json` 获取 TTS 和农场地址。缺少时询问，允许粘贴带 /docs 的链接。不要扫描网络。执行 `M voices --tts-url TTS地址` 和 `M models --tts-url TTS地址`。
-- 给用户展示实际音色及模型，邀请选择音色、模型、语言、输出格式、稳定度及该模型支持的参数。可以提出推荐值，等用户选择。交互终端可直接运行 `M setup`。Agent 代装时在确认后运行以下命令，替换所有占位符。若仍在仓库根目录，可改用 `python3 install.py` 替换 `M setup`，它会同时安装 Skill 并检查连接。
-- `M setup --non-interactive --tts-url TTS地址 --farm-url 农场地址 --voice 音色名或ID --model 模型ID --language "" --format mp3_44100_128 --stability 0.5 --similarity-boost 0.75`。设置后执行 `M doctor`。默认测试只检查元数据、GPU 和 20 字节传输，不合成、不渲染。
-- 连接失败时指出受影响的服务。另一个服务可独立使用。不要把内网地址、配置、素材或账号信息提交到公开仓库。
+- 固定配置为 `~/.config/manduo-lan/config.json`，Windows 为 `%USERPROFILE%\.config\manduo-lan\config.json`，UTF-8。两个服务都使用内网 IPv4 直连，无需 API Key。默认已内置内网服务地址：TTS 为 `http://192.168.10.132:8787`，Blender 渲染农场为 `http://192.168.10.132:8765`。文本可能转到 ElevenLabs，场景可能传到远程 GPU。
+- 若没有配置，默认直接使用内置内网地址，不需要向用户询问地址（仅当用户明确要改地址或提供 `lan.local.json` 时才覆盖）。直接执行 `M voices` 和 `M models` 查询服务。
+- 给用户展示实际音色及模型，邀请选择音色、模型、语言、输出格式、稳定度及该模型支持的参数。可以提出推荐值，等用户选择。交互终端可直接运行 `M setup`（默认跳过地址填写，如需改地址可加 `--ask-urls`）。Agent 代装时在确认后运行以下命令，替换所有占位符。若仍在仓库根目录，可改用 `python3 install.py` 替换 `M setup`，它会同时安装 Skill 并检查连接。
+- `M setup --non-interactive --voice 音色名或ID --model 模型ID --language "" --format mp3_44100_128 --stability 0.5 --similarity-boost 0.75`（如需覆盖默认地址再补充 `--tts-url` 和 `--farm-url`）。设置后执行 `M doctor`。默认测试只检查元数据、GPU 和 20 字节传输，不合成、不渲染。
+- 连接失败时指出受影响的服务。另一个服务可独立使用。不要把个人配置、素材或账号信息提交到公开仓库。
 
 ## 配音
 
@@ -25,7 +25,7 @@ description: 漫哚内网工具。用户提到漫哚、内网 TTS、ElevenLabs �
 ## Blender 单帧渲染
 
 1. 用 `M pool` 查看在线节点。只提交用户指定且可信、已打包外部资源的 .blend（最多 1 GiB）。兼容 Blender 5.2.4，禁用自动脚本、合成器、序列编辑器、多视图和 Freestyle。无匹配显卡时请用户在主机手动开机，仅明确要求排队时加 `--queue`。
-2. 使用 `M render "/项目/场景.blend" --engine cycles --gpu auto --frame 1 --samples 32 -o "/项目/结果.png"`。省略参数沿用配置。可选 L4、T4，支持 cycles、eevee、workbench。可传 `--width 1920 --height 1080 --scale 100 --camera Camera --transparent`。只有 Cycles 支持 `--denoise` 和 `--seed`。布尔参数可加 no- 前缀关闭。
+2. 使用 `M render "/项目/场景.blend" --engine cycles --gpu auto --frame 1 --samples 32 -o "/项目/结果.png"`。省略参数沿用配置。可选 LOCAL、L4、T4，支持 cycles、eevee、workbench。可传 `--width 1920 --height 1080 --scale 100 --camera Camera --transparent`。只有 Cycles 支持 `--denoise` 和 `--seed`。布尔参数可加 no- 前缀关闭。
 3. 记录返回的任务 ID。默认每 4 秒查询，最多等待 1800 秒。耗时任务可用 `--no-wait` 代替 -o 后立即返回。用 `M status ID` 检查，再用 `M result ID --wait 1800 -o "/项目/结果.png"` 恢复等待并下载。输出为 PNG，服务保留 72 小时。
 4. 上传超时先查 `M jobs`，避免重复提交。失败时报告服务的 error，不自行改引擎。仅在用户明确指定要取消的任务时执行 `M cancel ID`。共享队列中可能有其他电脑的任务。
 5. 成功后报告保存路径、字节数、实际显卡和任务 ID。已有文件不会覆盖。

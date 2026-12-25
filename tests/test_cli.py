@@ -28,11 +28,18 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/api/voices": {"voices": [{"name": "Voice A", "voice_id": "test-voice"}]},
             "/api/models": {
+                "default_model": MODEL,
                 "models": [{"id": MODEL, "name": "V4"}],
                 "languages": [{"code": "", "label": "自动"}],
                 "output_formats": [{"id": "mp3_44100_128", "label": "MP3"}],
             },
-            "/v1/pool": {"nodes": [{"gpu": "T4", "kinds": ["blender"], "busy": False}], "queue": 0},
+            "/v1/pool": {
+                "nodes": [
+                    {"gpu": "T4", "kinds": ["blender"], "busy": False},
+                    {"gpu": "LOCAL", "kinds": ["blender"], "busy": False},
+                ],
+                "queue": 0,
+            },
             "/v1/check": {"ok": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()},
             "/v1/jobs": {"id": "job-1"} if body else [{"id": "job-1"}],
             "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "T4", "result_bytes": len(PNG)},
@@ -81,7 +88,7 @@ class ClientTests(unittest.TestCase):
             "--farm-url",
             self.url,
             install=True,
-            stdin="\n\n1\n1\n\n\n0.42\n0.65\n",
+            stdin="1\n1\n\n\n0.42\n0.65\n",
         )
         self.server.calls.clear()
         (self.home / "测试.blend").write_bytes(b"BLENDER-test")
@@ -169,6 +176,38 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(self.server.calls)
         self.call("render", "测试.blend", "--gpu", "L4", "--no-wait", fail=True)
         self.assertEqual([c[0] for c in self.server.calls], ["GET"])
+
+    def test_ask_urls_override(self):
+        self.call(
+            "--ask-urls",
+            "--tts-url",
+            self.url,
+            "--farm-url",
+            self.url,
+            install=True,
+            stdin=f"{self.url}/docs\n{self.url}\n1\n1\n\n\n0.5\n0.75\n",
+        )
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["tts"]["url"], self.url)
+        self.assertEqual(cfg["render"]["url"], self.url)
+
+    def test_local_gpu_and_default_model(self):
+        self.call("render", "测试.blend", "--gpu", "LOCAL", "-o", "local.png")
+        self.assertEqual((self.home / "local.png").read_bytes(), PNG)
+        self.config.unlink()
+        self.call(
+            "--non-interactive",
+            "--tts-url",
+            self.url,
+            "--farm-url",
+            self.url,
+            "--voice",
+            "Voice A",
+            install=True,
+        )
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["tts"]["model_id"], MODEL)
+        self.assertEqual(cfg["tts"]["voice_id"], "test-voice")
 
 
 if __name__ == "__main__":

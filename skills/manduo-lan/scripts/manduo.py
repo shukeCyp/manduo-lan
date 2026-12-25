@@ -14,6 +14,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 CONFIG = Path.home() / ".config" / "manduo-lan" / "config.json"
+DEFAULT_TTS_URL = "http://192.168.10.132:8787"
+DEFAULT_FARM_URL = "http://192.168.10.132:8765"
 WEB3 = "eleven_v3"
 WEB4 = "eleven_v4_exp_baseref_pi"
 VOICE_DEFAULTS = {
@@ -140,7 +142,15 @@ def settings():
         isinstance(data, dict) and all(isinstance(data.get(k), dict) for k in ("tts", "render")),
         f"请检查配置 {CONFIG}",
     )
+    if not data["tts"].get("url"):
+        data["tts"]["url"] = DEFAULT_TTS_URL
+    if not data["render"].get("url"):
+        data["render"]["url"] = DEFAULT_FARM_URL
     return data
+
+
+def render_settings():
+    return settings()["render"] if CONFIG.is_file() else dict(RENDER_DEFAULTS, url=DEFAULT_FARM_URL)
 
 
 def save_settings(data):
@@ -222,15 +232,21 @@ def setup(args):
     farm = RENDER_DEFAULTS | old["render"]
     interactive = not args.non_interactive
     print("漫哚内网工具 · 内网服务可能将文本和场景转发至云端，请使用可信服务。")
-    for service, label, url in ((tts, "TTS", args.tts_url), (farm, "Blender", args.farm_url)):
-        prev = url or service.get("url", "")
-        service["url"] = base(ask(label + " 内网地址或文档链接", prev) if interactive else prev)
+    for service, label, url, default_url in (
+        (tts, "TTS", args.tts_url, DEFAULT_TTS_URL),
+        (farm, "Blender", args.farm_url, DEFAULT_FARM_URL),
+    ):
+        prev = url or service.get("url") or default_url
+        service["url"] = base(ask(label + " 内网地址或文档链接", prev) if (interactive and args.ask_urls) else prev)
+        if interactive and not args.ask_urls:
+            print(f"{label} 服务地址: {service['url']}")
     meta = request(tts["url"], "/api/models")
     voices = request(tts["url"], "/api/voices")["voices"]
     tts = override(tts, args)
+    default_model = tts["model_id"] or meta.get("default_model") or ""
     if interactive:
         tts["voice_id"] = choose("默认音色", voices, "voice_id", tts["voice_id"] or None, True)
-        tts["model_id"] = choose("合成模型", meta["models"], "id", tts["model_id"] or None)
+        tts["model_id"] = choose("合成模型", meta["models"], "id", default_model or None)
         tts["language_code"] = choose("语言", meta["languages"], "code", tts["language_code"])
         tts["output_format"] = choose("音频格式", meta["output_formats"], "id", tts["output_format"])
         tts["stability"] = number("稳定度", tts["stability"])
@@ -245,6 +261,8 @@ def setup(args):
                 "value",
                 tts["use_speaker_boost"],
             )
+    elif not tts["model_id"] and default_model:
+        tts["model_id"] = default_model
     for voice in voices:
         if voice["name"].casefold() == tts["voice_id"].casefold():
             tts["voice_id"] = voice["voice_id"]
@@ -327,7 +345,7 @@ def render_params(args, opts):
         args,
     )
     params = {k: v for k, v in params.items() if k != "url" and v is not None}
-    check(params["gpu"] in ("auto", "L4", "T4"), "GPU 应为 auto、L4 或 T4")
+    check(params["gpu"] in ("auto", "LOCAL", "L4", "T4"), "GPU 应为 auto、LOCAL、L4 或 T4")
     check(params["engine"] in ("cycles", "eevee", "workbench"), "不支持的渲染引擎")
     check(("width" in params) == ("height" in params), "请同时指定宽度和高度")
     for key, lo, hi in (
@@ -402,6 +420,7 @@ def jobs(args, opts):
         return show(request(url, path))
     target = destination(args.output, "png")
     deadline = time.monotonic() + args.wait
+    step = 1
     while True:
         job = request(url, path)
         state = job["status"]
@@ -409,8 +428,10 @@ def jobs(args, opts):
             receipt = request(url, path + "/result", timeout=300, save=download(target, job["result_bytes"]))
             return show(dict(receipt, id=job_id, assigned_gpu=job.get("assigned_gpu")))
         check(state in ("queued", "running"), f"{job_id} {state} {job.get('error', '')}")
-        check(time.monotonic() < deadline, f"{job_id} 仍在 {state}，请稍后用 result 下载，勿重复提交")
-        time.sleep(4)
+        remaining = deadline - time.monotonic()
+        check(remaining > 0, f"{job_id} 仍在 {state}，请稍后用 result 下载，勿重复提交")
+        time.sleep(min(step, remaining))
+        step = min(step * 2, 4)
 
 
 def voice_options(parser):
@@ -431,6 +452,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     wizard = commands.add_parser("setup", help="设置或修改本机默认值")
     wizard.add_argument("--non-interactive", action="store_true")
+    wizard.add_argument("--ask-urls", action="store_true", help="交互修改默认服务地址")
     wizard.add_argument("--tts-url")
     wizard.add_argument("--farm-url")
     voice_options(wizard)
@@ -458,7 +480,7 @@ def main(argv=None):
     render.add_argument("--wait", type=int, default=1800)
     render.add_argument("--no-wait", action="store_true")
     render.add_argument("--queue", action="store_true")
-    render.add_argument("--gpu", choices=("auto", "T4", "L4"))
+    render.add_argument("--gpu", choices=("auto", "LOCAL", "T4", "L4"))
     render.add_argument("--engine", choices=("cycles", "eevee", "workbench"))
     render.add_argument("--camera")
     for name in ("frame", "samples", "width", "height", "scale", "seed"):
@@ -469,14 +491,13 @@ def main(argv=None):
     if args.command == "setup":
         return setup(args)
     if args.command in ("voices", "models"):
-        url = args.tts_url or settings()["tts"]["url"]
+        url = args.tts_url or (settings()["tts"]["url"] if CONFIG.is_file() else DEFAULT_TTS_URL)
         return show(request(url, "/api/" + args.command))
-    data = settings()
     if args.command == "doctor":
-        return doctor(data)
+        return doctor(settings())
     if args.command == "tts":
-        return speak(args, data["tts"])
-    return jobs(args, data["render"])
+        return speak(args, settings()["tts"])
+    return jobs(args, render_settings())
 
 
 if __name__ == "__main__":
