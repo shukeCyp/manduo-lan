@@ -48,14 +48,14 @@ class Handler(BaseHTTPRequestHandler):
             },
             "/v1/pool": {
                 "nodes": [
-                    {"gpu": "T4", "kinds": ["blender"], "busy": False},
                     {"gpu": "LOCAL", "kinds": ["blender"], "busy": False},
+                    {"gpu": "LOCAL", "kinds": ["blender"], "busy": True},
                 ],
                 "queue": 0,
             },
             "/v1/check": {"ok": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()},
             "/v1/jobs": {"id": "job-1"} if body else [{"id": "job-1"}],
-            "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "T4", "result_bytes": len(self.server.zip_data)},
+            "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "LOCAL", "result_bytes": len(self.server.zip_data)},
         }
         if url.path == "/api/tts":
             content, kind = b"ID3fixture", "audio/mpeg"
@@ -213,7 +213,8 @@ class ClientTests(unittest.TestCase):
         self.call("tts", "--text", "test", "--dry-run", "-o", "x.mp3")
         self.assertFalse(self.server.calls)
         self.call("render", "测试.blend", "--gpu", "L4", "--no-wait", fail=True)
-        self.assertEqual([c[0] for c in self.server.calls], ["GET"])
+        self.call("render", "测试.blend", "--gpu", "LOCAL", "--no-wait", fail=True)
+        self.assertFalse(self.server.calls)
 
     def test_ask_urls_override(self):
         self.call(
@@ -229,9 +230,11 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(cfg["tts"]["url"], self.url)
         self.assertEqual(cfg["render"]["url"], self.url)
 
-    def test_local_gpu_and_default_model(self):
-        self.call("render", "测试.blend", "--gpu", "LOCAL", "-o", "local.zip")
+    def test_coordinator_managed_dispatch_and_default_model(self):
+        self.call("render", "测试.blend", "-o", "local.zip")
         self.assertEqual((self.home / "local.zip").read_bytes(), ZIP)
+        _, _, params, _ = self.server.calls[1]
+        self.assertNotIn("gpu", params)
         self.config.unlink()
         self.call(
             "--non-interactive",

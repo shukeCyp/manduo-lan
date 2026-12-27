@@ -28,8 +28,8 @@ VOICE_DEFAULTS = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
-RENDER_DEFAULTS = {"engine": "cycles", "gpu": "auto", "samples": 32}
-GPU_CHOICES = ("auto", "LOCAL", "L4", "T4", "G4", "A100", "H100")
+RENDER_DEFAULTS = {"engine": "cycles", "samples": 32}
+GPU_CHOICES = ("auto",)
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
 ERRORS = (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, RuntimeError)
 
@@ -363,8 +363,12 @@ def speak(args, opts):
 
 
 def render_params(args, opts):
-    # Ignore legacy single-frame "frame" defaults from older config.json files.
-    clean_opts = {k: v for k, v in opts.items() if k not in ("url", "frame", "frame_end", "frame_step", "all_frames")}
+    # Ignore legacy single-frame and client-side GPU scheduling fields; coordinator exclusively controls dispatch.
+    clean_opts = {
+        k: v
+        for k, v in opts.items()
+        if k not in ("url", "gpu", "frame", "frame_end", "frame_step", "all_frames")
+    }
     params = override(
         RENDER_DEFAULTS
         | {
@@ -375,7 +379,9 @@ def render_params(args, opts):
         args,
     )
     params = {k: v for k, v in params.items() if k != "url" and v is not None}
-    check(params["gpu"] in GPU_CHOICES, f"GPU 应为 {'、'.join(GPU_CHOICES)}")
+    if "gpu" in params:
+        check(params["gpu"] in GPU_CHOICES, "任务调度完全由主控服务控制，调用方无权指定节点或 GPU 型号")
+        params.pop("gpu", None)
     check(params["engine"] in ("cycles", "eevee", "workbench"), "不支持的渲染引擎")
     check(("width" in params) == ("height" in params), "请同时指定宽度和高度")
     has_start = "frame" in params
@@ -431,8 +437,8 @@ def submit(args, opts):
     if not args.queue:
         nodes = request(opts["url"], "/v1/pool")["nodes"]
         check(
-            any("blender" in n["kinds"] and params["gpu"] in ("auto", n["gpu"]) for n in nodes),
-            "没有匹配的在线 GPU，请在主机手动开机。明确需要排队时可指定 --queue",
+            any("blender" in n["kinds"] and n["gpu"] != "CPU" for n in nodes),
+            "暂无在线 Windows GPU 渲染节点，请先确认渲染子电脑已上线。明确需要排队时可指定 --queue",
         )
     with path.open("rb") as stream:
         job = request(opts["url"], "/v1/jobs?" + urlencode(dict(params, name=path.name)), stream, timeout=600)
@@ -529,7 +535,7 @@ def main(argv=None):
     render.add_argument("--wait", type=int, default=3600)
     render.add_argument("--no-wait", action="store_true")
     render.add_argument("--queue", action="store_true")
-    render.add_argument("--gpu", choices=GPU_CHOICES)
+    render.add_argument("--gpu", choices=GPU_CHOICES, help="由主控服务统一调度，无需指定")
     render.add_argument("--engine", choices=("cycles", "eevee", "workbench"))
     render.add_argument("--camera")
     render.add_argument("--frame", type=int, help="连渲起始帧（必须与 --frame-end 同时使用；省略则整镜头连渲）")

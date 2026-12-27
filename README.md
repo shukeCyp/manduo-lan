@@ -38,7 +38,7 @@ Agent 请先阅读 [SKILL.md](skills/manduo-lan/SKILL.md)，用 `voices` 和 `mo
 
 - `tts.url` 和 `render.url` 填服务根地址。仅接受私网或回环 IPv4，绕过系统代理，不跟随重定向。支持本项目约定的免 API Key 服务。
 - `tts.voice_id` 填音色 ID 或名称，`model_id` 填模型 ID，`language_code` 留空表示自动检测。V4 Exp 对应 `eleven_v4_exp_baseref_pi`，支持 `stability` 和 `similarity_boost`。经典模型额外支持 `speed`、`style` 和 `use_speaker_boost`。
-- `render` 默认值为 `gpu=auto`、`engine=cycles`、`samples=32`，默认整镜头连渲（`all_frames=true`，打包输出 `.zip`，**不支持单帧提交**）。可改用 LOCAL、L4、T4、G4、A100 或 H100，支持 Cycles、EEVEE、Workbench。宽高须同时指定；如需指定帧段，须同时传 `--frame` 与 `--frame-end`。
+- `render` 默认值为 `engine=cycles`、`samples=32`，默认整镜头连渲（`all_frames=true`，打包输出 `.zip`，**不支持单帧提交**）。**任务调度与节点分配完全由主控服务控制，调用方无需也不能指定 GPU/节点**；支持 Cycles、EEVEE、Workbench。宽高须同时指定；如需指定帧段，须同时传 `--frame` 与 `--frame-end`。
 - 直连内网仅表示客户端的连接方式。合成服务可能向 ElevenLabs 发送文本，农场可能向云端 GPU 发送场景。只向可信服务提交可共享的内容。
 
 ## 命令行小测试
