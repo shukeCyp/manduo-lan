@@ -1,8 +1,8 @@
 # 漫哚内网工具
 
-一个给 Codex 用的 Skill。安装后可以让 Agent 使用你的内网 TTS 服务生成配音，或把打包好的 Blender 场景镜头发到内网渲染农场，单进程连渲并下载 PNG 序列 ZIP。
+一个给 Codex 用的 Skill。安装后可以让 Agent 使用你的内网 TTS 服务生成配音，或把打包好的 Blender 场景一次提交给内网渲染农场，下载一份 PNG 序列 ZIP。
 
-> 帮我用默认音色把旁白.txt 合成旁白.mp3，再用 EEVEE 整镜头渲染 EP02_S08.blend，采样 24，输出 1080×1920，下载 ZIP 并解压到 frames 目录。
+> 帮我用默认音色把旁白.txt 合成旁白.mp3，再用 EEVEE 渲染完整的海岛.blend，采样 24，输出 1080×1920，下载 ZIP 并解压到 frames 目录。
 
 ## 安装
 
@@ -38,27 +38,32 @@ Agent 请先阅读 [SKILL.md](skills/manduo-lan/SKILL.md)，用 `voices` 和 `mo
 
 - `tts.url` 和 `render.url` 填服务根地址。仅接受私网或回环 IPv4，绕过系统代理，不跟随重定向。支持本项目约定的免 API Key 服务。
 - `tts.voice_id` 填音色 ID 或名称，`model_id` 填模型 ID，`language_code` 留空表示自动检测。V4 Exp 对应 `eleven_v4_exp_baseref_pi`，支持 `stability` 和 `similarity_boost`。经典模型额外支持 `speed`、`style` 和 `use_speaker_boost`。
-- `render` 默认值为 `engine=cycles`、`samples=32`，默认整镜头连渲（`all_frames=true`，打包输出 `.zip`，**不支持单帧提交**）。**任务调度与节点分配完全由主控服务控制，调用方无需也不能指定 GPU/节点**；支持 Cycles、EEVEE、Workbench。宽高须同时指定；如需指定帧段，须同时传 `--frame` 与 `--frame-end`。
+- `render` 默认值为 `engine=cycles`、`samples=32`，默认整场景连渲（`all_frames=true`，打包输出 `.zip`，**不支持单帧提交**）。**任务调度与节点分配完全由主控服务控制，调用方无需也不能指定 GPU/节点**；支持 Cycles、EEVEE、Workbench。宽高须同时指定；如需指定帧段，须同时传 `--frame` 与 `--frame-end`。
 - 直连内网仅表示客户端的连接方式。合成服务可能向 ElevenLabs 发送文本，农场可能向云端 GPU 发送场景。只向可信服务提交可共享的内容。
 
 ## 命令行小测试
 
-在仓库根目录执行。前两条不消耗合成或渲染额度。
+在仓库根目录执行。以下命令不消耗合成或渲染额度。将海岛.blend 替换为本地工程路径。
 
 ```sh
 M=skills/manduo-lan/scripts/manduo.py
 python3 "$M" doctor
 python3 "$M" tts --text "欢迎使用漫哚" -o test.mp3 --dry-run
+python3 "$M" render 海岛.blend --dry-run
 ```
 
-下面的命令会实际使用服务。请按所选格式调整音频后缀。渲染前请将外部资源打包进 `.blend`；**不支持单帧提交**，每个镜头一次提交、单机同进程连渲全部帧并打包为 `.zip` 返回。
+## 一个场景，一个任务
+
+同一场景里切换 8 个机位，默认只上传一次主工程。把运镜和切镜保留在工程时间线上，打包外部资源，省略帧范围和 `--camera`。例如 24 fps、时长 60 秒、步长为 1 的场景，主控只接收一个任务，返回包含 1,440 张 PNG 的 ZIP。旧配置里的相机和帧段不会覆盖工程时间线。只有需要固定相机时才指定 `--camera`。
+
+`render --dry-run` 在本地检查文件和请求参数，显示将要提交的任务数和参数，不联网、不读取 Blender 内部场景。下面的命令会实际使用服务。
 
 ```sh
 python3 "$M" tts --file 旁白.txt -o 旁白.mp3
-python3 "$M" render EP02_S08.blend --engine eevee --samples 24 -o EP02_S08.zip --extract-dir EP02_S08_frames
+python3 "$M" render 海岛.blend --engine eevee --samples 24 -o 海岛.zip --extract-dir 海岛_frames
 ```
 
-多镜头并行渲染可用 `--no-wait` 替代 `-o EP02_S08.zip`，一次把多个镜头都提交给多台节点并行跑，记录各自的任务 ID；之后用 `result ID --wait 3600 -o EP02_S08.zip --extract-dir EP02_S08_frames` 下载并解压。连接中断先用 `jobs` 查询，避免重复提交。更多选项见 `tts --help` 和 `render --help`。
+多个独立场景各提交一次。指定试渲范围时，在同一条命令里加 `--frame 1 --frame-end 48`，有效帧数至少为 2。使用 `--no-wait` 时省略 `-o` 和 `--extract-dir`，保存任务 ID，之后用 `result ID --wait 3600 -o 海岛.zip --extract-dir 海岛_frames` 下载。下载失败沿用原 ID，提交时连接中断先查 `jobs`，避免重复提交。更多选项见 `tts --help` 和 `render --help`。
 
 ## 服务接口与测试
 

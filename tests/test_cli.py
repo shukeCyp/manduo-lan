@@ -152,7 +152,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(self.server.calls), 1)
 
     def test_render(self):
-        # Even if legacy config.json still has "frame": 1, default render submits whole-shot all_frames=true.
+        # Even if legacy config.json still has "frame": 1, default render submits whole-scene all_frames=true.
         cfg = json.loads(self.config.read_text(encoding="utf-8"))
         cfg["render"]["frame"] = 1
         self.config.write_text(json.dumps(cfg), encoding="utf-8")
@@ -191,6 +191,55 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(range_params["frame_end"], ["10"])
         self.assertEqual(range_params["frame_step"], ["2"])
         self.assertNotIn("all_frames", range_params)
+
+    def test_one_scene_one_upload(self):
+        # A project can contain a master timeline and several exported shot files.
+        for n in range(8):
+            (self.home / f"shot-{n}.blend").write_bytes(b"unused")
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        cfg["render"].update(camera="Old", frame=5, frame_end=9, frame_step=2, gpu="L4", samples=8)
+        self.config.write_text(json.dumps(cfg), encoding="utf-8")
+        args = ["render", "测试.blend", "--width", "1920", "--height", "1080"]
+        preview = json.loads(self.call(*args, "--dry-run"))
+        self.assertFalse(self.server.calls)
+        self.assertEqual(preview["jobs"], 1)
+        self.assertEqual(
+            preview["params"],
+            {
+                "engine": "cycles",
+                "samples": 8,
+                "width": 1920,
+                "height": 1080,
+                "all_frames": "true",
+                "name": "测试.blend",
+            },
+        )
+        job = json.loads(self.call(*args, "--no-wait"))
+        self.call("status", job["id"])
+        self.call("result", job["id"], "-o", "scene.zip", "--extract-dir", "sequence")
+        self.assertEqual((self.home / "scene.zip").read_bytes(), ZIP)
+        posts = [c for c in self.server.calls if c[0] == "POST"]
+        expected = {k: [str(v)] for k, v in preview["params"].items()}
+        self.assertEqual(posts, [("POST", "/v1/jobs", expected, b"BLENDER-test")])
+
+    def test_explicit_camera_and_range(self):
+        self.call(
+            "render", "测试.blend", "--camera", "CloseUp", "--frame", "191", "--frame-end", "194", "--no-wait"
+        )
+        posts = [c for c in self.server.calls if c[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        params = posts[0][2]
+        self.assertEqual(params["camera"], ["CloseUp"])
+        self.assertEqual(params["frame"], ["191"])
+        self.assertEqual(params["frame_end"], ["194"])
+        self.assertNotIn("all_frames", params)
+
+    def test_no_effective_single_frame(self):
+        args = ["render", "测试.blend", "--frame", "10", "--frame-end"]
+        self.call(*args, "10", "--no-wait", fail=True)
+        self.call(*args, "11", "--frame-step", "2", "--no-wait", fail=True)
+        self.call(*args, "10", "--dry-run", fail=True)
+        self.assertFalse(self.server.calls)
 
     def test_recovery(self):
         self.call("render", "测试.blend", "--no-wait")

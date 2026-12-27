@@ -363,32 +363,18 @@ def speak(args, opts):
 
 
 def render_params(args, opts):
-    # Ignore legacy single-frame and client-side GPU scheduling fields; coordinator exclusively controls dispatch.
-    clean_opts = {
-        k: v
-        for k, v in opts.items()
-        if k not in ("url", "gpu", "frame", "frame_end", "frame_step", "all_frames")
-    }
-    params = override(
-        RENDER_DEFAULTS
-        | {
-            k: None
-            for k in ("width", "height", "scale", "transparent", "camera", "seed", "denoise", "frame", "frame_end", "frame_step")
-        }
-        | clean_opts,
-        args,
-    )
-    params = {k: v for k, v in params.items() if k != "url" and v is not None}
-    if "gpu" in params:
-        check(params["gpu"] in GPU_CHOICES, "任务调度完全由主控服务控制，调用方无权指定节点或 GPU 型号")
-        params.pop("gpu", None)
+    # A saved shot override must not pin a different scene to a single camera or frame.
+    defaults = RENDER_DEFAULTS | dict.fromkeys(("width", "height", "scale", "transparent", "seed", "denoise"))
+    defaults.update({key: opts[key] for key in defaults if key in opts})
+    params = override(dict(defaults, camera=None, frame=None, frame_end=None, frame_step=None), args)
+    params = {k: v for k, v in params.items() if v is not None}
     check(params["engine"] in ("cycles", "eevee", "workbench"), "不支持的渲染引擎")
     check(("width" in params) == ("height" in params), "请同时指定宽度和高度")
     has_start = "frame" in params
     has_end = "frame_end" in params
     check(
         has_start == has_end,
-        "已关闭单帧渲染：请省略 --frame 默认整镜头连渲，或同时指定 --frame 与 --frame-end 连渲帧段",
+        "已关闭单帧渲染：请省略 --frame 默认整场景连渲，或同时指定 --frame 与 --frame-end 连渲帧段",
     )
     if not has_end:
         params["all_frames"] = "true"
@@ -407,7 +393,9 @@ def render_params(args, opts):
     if has_end:
         check(params["frame_end"] >= params["frame"], "结束帧 --frame-end 不能小于起始帧 --frame")
         step = params.get("frame_step", 1)
-        check(((params["frame_end"] - params["frame"]) // step) + 1 <= 5000, "单次连渲最多支持 5000 帧")
+        count = (params["frame_end"] - params["frame"]) // step + 1
+        check(count >= 2, "农场不支持单帧，请调整帧段或步长，确保至少渲染两帧")
+        check(count <= 5000, "单次连渲最多支持 5000 帧")
     if "width" in params:
         check(
             params["width"] * params["height"] * params.get("scale", 100) ** 2 <= 8192**2 * 10000,
@@ -426,22 +414,25 @@ def render_params(args, opts):
     return params
 
 
-def submit(args, opts):
+def scene_request(args, opts):
     path = Path(args.scene).expanduser()
     check(
         path.is_file() and path.suffix.lower() == ".blend" and len(path.name) <= 140,
         "需要一个文件名不超过 140 字符的 .blend 文件",
     )
     check(0 < path.stat().st_size <= 1024**3, "场景为空或超过 1 GiB")
-    params = render_params(args, opts)
-    if not args.queue:
-        nodes = request(opts["url"], "/v1/pool")["nodes"]
+    return path, dict(render_params(args, opts), name=path.name)
+
+
+def submit(path, params, url, *, queue):
+    if not queue:
+        nodes = request(url, "/v1/pool")["nodes"]
         check(
             any("blender" in n["kinds"] and n["gpu"] != "CPU" for n in nodes),
             "暂无在线 Windows GPU 渲染节点，请先确认渲染子电脑已上线。明确需要排队时可指定 --queue",
         )
     with path.open("rb") as stream:
-        job = request(opts["url"], "/v1/jobs?" + urlencode(dict(params, name=path.name)), stream, timeout=600)
+        job = request(url, "/v1/jobs?" + urlencode(params), stream, timeout=600)
     show(job)
     return job["id"]
 
@@ -453,12 +444,23 @@ def jobs(args, opts):
     if args.command == "jobs":
         return show(request(url, "/v1/jobs?limit=50"))
     if args.command == "render":
-        check(args.no_wait or args.output, "请提供 -o 镜头结果.zip 或指定 --no-wait")
+        check(args.dry_run or args.no_wait or args.output, "请提供 -o 场景结果.zip 或指定 --no-wait")
         check(not (args.no_wait and args.output), "--no-wait 时请在下载阶段指定输出路径")
         check(not (args.no_wait and args.extract_dir), "--no-wait 时请在 result 阶段指定 --extract-dir")
+        path, params = scene_request(args, opts)
+        if args.dry_run:
+            return show(
+                {
+                    "dry_run": True,
+                    "jobs": 1,
+                    "scene": str(path.absolute()),
+                    "bytes": path.stat().st_size,
+                    "params": params,
+                }
+            )
         if args.output:
             destination(args.output, "zip")
-        job_id = submit(args, opts)
+        job_id = submit(path, params, url, queue=args.queue)
         if args.no_wait:
             return
     else:
@@ -528,16 +530,21 @@ def main(argv=None):
             sub.add_argument("-o", "--output", required=True)
             sub.add_argument("--extract-dir", help="下载 ZIP 后自动解压 PNG 序列到此目录")
             sub.add_argument("--wait", type=int, default=0)
-    render = commands.add_parser("render", help="提交整镜头 / 帧段 Blender 连渲任务（输出 ZIP，不支持单帧）")
-    render.add_argument("scene")
-    render.add_argument("-o", "--output", help="输出 ZIP 路径（例 shot.zip）")
+    render = commands.add_parser(
+        "render",
+        help="一个 Blender 场景提交一次，返回一份 PNG 序列 ZIP",
+        description="每次提交一个场景。默认连渲全部帧，保留相机切换，由主控分配节点。",
+    )
+    render.add_argument("scene", help="已打包的 .blend 主工程")
+    render.add_argument("--dry-run", action="store_true", help="离线预览任务参数，不联网、不上传")
+    render.add_argument("-o", "--output", help="输出 ZIP 路径（例 scene.zip）")
     render.add_argument("--extract-dir", help="下载 ZIP 后自动解压 PNG 序列到此目录")
     render.add_argument("--wait", type=int, default=3600)
     render.add_argument("--no-wait", action="store_true")
     render.add_argument("--queue", action="store_true")
     render.add_argument("--gpu", choices=GPU_CHOICES, help="由主控服务统一调度，无需指定")
     render.add_argument("--engine", choices=("cycles", "eevee", "workbench"))
-    render.add_argument("--camera")
+    render.add_argument("--camera", help="明确指定固定机位时使用，默认沿用工程相机切换")
     render.add_argument("--frame", type=int, help="连渲起始帧（必须与 --frame-end 同时使用；省略则整镜头连渲）")
     render.add_argument("--frame-end", type=int, help="连渲结束帧（必须与 --frame 同时使用）")
     render.add_argument("--frame-step", type=int, help="连渲步长（1–100，默认 1）")
