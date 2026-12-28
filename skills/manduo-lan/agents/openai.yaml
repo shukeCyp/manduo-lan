@@ -1,4 +1,4 @@
 interface:
   display_name: "漫哚内网工具"
-  short_description: "内网配音与 Blender 渲染农场，默认一个场景一次提交，保留多机位切换"
-  default_prompt: "请用 $manduo-lan 生成配音或提交 Blender 渲染，按场景各提交一次，保留时间线上的相机切换。"
+  short_description: "内网 Blender 渲染农场，每个场景提交一次，保留多机位切换"
+  default_prompt: "请用 $manduo-lan 将 Blender 场景提交到内网渲染农场，每个场景提交一次，保留时间线上的相机切换，完成后下载 PNG 序列 ZIP。"

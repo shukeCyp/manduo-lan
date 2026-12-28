@@ -1,26 +1,18 @@
 ---
 name: manduo-lan
-description: 漫哚内网工具。用户提到漫哚、内网 TTS、ElevenLabs 内网配音、默认音色、查询内网 GPU 或用自己的 Blender 渲染农场按场景提交、跟踪、下载和取消任务时使用。也用于安装或修改这两个内网服务的个人配置。
+description: 漫哚内网工具。用于查看内网 GPU，向 Blender 渲染农场按场景提交任务、跟踪进度、下载并解压 PNG 序列、取消任务，以及安装工具或修改本机渲染配置。
 ---
 
 # 漫哚内网工具
 
 使用本目录的 `scripts/manduo.py`，下文用 `M` 表示 `python3 -X utf8 "<本 Skill 的绝对目录>/scripts/manduo.py"`。Windows 可用 `py -3 -X utf8`。在用户项目目录运行，所有素材和结果使用绝对路径。调用前读取当前配置，仅在明确要求保存时修改默认值。
 
-## 首次安装和设置
+## 安装与连接检查
 
-- 固定配置为 `~/.config/manduo-lan/config.json`，Windows 为 `%USERPROFILE%\.config\manduo-lan\config.json`，UTF-8。两个服务都使用内网 IPv4 直连，无需 API Key。默认已内置内网服务地址：TTS 为 `http://192.168.10.132:8787`，Blender 渲染农场为 `http://192.168.10.132:8765`。文本可能转到 ElevenLabs，场景可能传到远程 GPU。
-- 若没有配置，默认直接使用内置内网地址，不需要向用户询问地址（仅当用户明确要改地址或提供 `lan.local.json` 时才覆盖）。直接执行 `M voices` 和 `M models` 查询服务。
-- 给用户展示实际音色及模型，邀请选择音色、模型、语言、输出格式、稳定度及该模型支持的参数。可以提出推荐值，等用户选择。交互终端可直接运行 `M setup`（默认跳过地址填写，如需改地址可加 `--ask-urls`）。Agent 代装时在确认后运行以下命令，替换所有占位符。若仍在仓库根目录，可改用 `python3 install.py` 替换 `M setup`，它会同时安装 Skill 并检查连接。
-- `M setup --non-interactive --voice 音色名或ID --model 模型ID --language "" --format mp3_44100_128 --stability 0.5 --similarity-boost 0.75`（如需覆盖默认地址再补充 `--tts-url` 和 `--farm-url`）。设置后执行 `M doctor`。默认测试只检查元数据、GPU 和 20 字节传输，不合成、不渲染。
-- 连接失败时指出受影响的服务。另一个服务可独立使用。不要把个人配置、素材或账号信息提交到公开仓库。
-
-## 配音
-
-- 确认文本和输出路径，未指定参数时沿用配置。使用 `M tts --file "/项目/旁白.txt" -o "/项目/旁白.mp3"`。短文本可用 `--text "欢迎使用漫哚"`。可先加 `--dry-run` 查看参数。每次 1–5000 字，长文本按段落分批并编号，避免截断。
-- 仅本次更改可传 `--voice`、`--model`、`--language zh`、`--format`、`--stability`。空语言自动检测。用 `M models` 查看格式及后缀，输出路径必须对应 mp3、pcm 或 ulaw。
-- V4 对应 `eleven_v4_exp_baseref_pi`，支持稳定度和 `--similarity-boost`（均为 0–1）。V3 仅调稳定度。经典模型还支持 `--speed`（0.7–1.2）、`--style`（0–1）和 `--speaker-boost` 或 `--no-speaker-boost`。不擅自切换模型或重试可能扣费的请求。
-- 返回实际保存位置和字节数。只有明确要求试听、生成或试渲时才调用消耗额度的功能。
+- 在仓库根目录运行 `python3 install.py` 即可保存设置、安装 Skill 并检查连接。单独修改设置时用 `M setup`，可加 `--farm-url` 指定地址，或加 `--ask-urls` 在终端交互输入。
+- 配置文件为 UTF-8 编码的 `~/.config/manduo-lan/config.json`，Windows 为 `%USERPROFILE%\.config\manduo-lan\config.json`。只读取 `render`，重新安装或运行 `setup` 时也只保留该项。没有配置时直接使用内置农场地址 `http://192.168.10.132:8765`，无需询问地址。
+- 用 `M doctor` 检查在线节点、队列和 20 字节的测试上传。仅在用户要求渲染或试渲时才提交任务。
+- 农场使用内网 IPv4 直连，无需 API Key，场景可能传到远程 GPU。只向可信服务提交可共享的工程。不要把个人配置、素材或账号信息提交到公开仓库。
 
 ## Blender 渲染农场
 
@@ -40,6 +32,6 @@ description: 漫哚内网工具。用户提到漫哚、内网 TTS、ElevenLabs �
    M render "/项目/海岛.blend" -o "/项目/海岛.zip" --extract-dir "/项目/海岛帧序列"
    ```
 
-   用户明确要试渲或指定范围时，用一次 `--frame 1 --frame-end 48`，可加 `--frame-step`，实际至少两帧。引擎支持 `cycles`、`eevee`、`workbench`。宽高成对指定，采样、缩放和透明度等选项见 `M render --help`。只有 Cycles 支持 `--denoise` 和 `--seed`。
+   用户明确要试渲或指定范围时，用一次 `--frame 1 --frame-end 48`，可加 `--frame-step`，按步长计算的有效帧数须为 2–5000。引擎支持 `cycles`、`eevee`、`workbench`。宽高成对指定，采样、缩放和透明度等选项见 `M render --help`。只有 Cycles 支持 `--denoise` 和 `--seed`。
 4. 长任务可在提交时用 `--no-wait` 替代输出参数。记下任务 ID，用 `M status ID` 跟踪，完成后用 `M result ID --wait 3600 -o "/项目/海岛.zip" --extract-dir "/项目/海岛帧序列"` 取回。已取得 ID 后，等待超时或下载失败都沿用该 ID。上传中断且没有 ID 时先查 `M jobs`，按文件名、时间、大小和参数核对，未确认前不要重复提交。
 5. 结果保留 72 小时，已有文件不覆盖。核对帧号和数量，报告任务 ID、实际设备标识、ZIP 路径与字节数、解压目录和帧数。失败时报告服务的 `error`，不自行换引擎。只用 `M cancel ID` 取消用户明确指定的任务。

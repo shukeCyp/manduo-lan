@@ -15,19 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 CONFIG = Path.home() / ".config" / "manduo-lan" / "config.json"
-DEFAULT_TTS_URL = "http://192.168.10.132:8787"
 DEFAULT_FARM_URL = "http://192.168.10.132:8765"
-WEB3 = "eleven_v3"
-WEB4 = "eleven_v4_exp_baseref_pi"
-VOICE_DEFAULTS = {
-    "language_code": "",
-    "output_format": "mp3_44100_128",
-    "stability": 0.5,
-    "similarity_boost": 0.75,
-    "speed": 1.0,
-    "style": 0.0,
-    "use_speaker_boost": True,
-}
 RENDER_DEFAULTS = {"engine": "cycles", "samples": 32}
 GPU_CHOICES = ("auto",)
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
@@ -66,10 +54,7 @@ def request(host, path, body=None, *, method=None, save=None, timeout=10):
     connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     conn = connection(url.hostname, url.port, timeout=timeout)
     headers = {}
-    if isinstance(body, dict):
-        body = json.dumps(body, ensure_ascii=False).encode()
-        headers["Content-Type"] = "application/json"
-    elif body is not None:
+    if body is not None:
         headers["Content-Type"] = "application/octet-stream"
         if not isinstance(body, bytes):
             headers["Content-Length"] = str(os.fstat(body.fileno()).st_size)
@@ -92,36 +77,23 @@ def request(host, path, body=None, *, method=None, save=None, timeout=10):
         conn.close()
 
 
-def destination(path, ext):
+def destination(path):
     target = Path(path).expanduser().absolute()
-    check(target.suffix.lower() == "." + ext, f"请使用 .{ext} 后缀")
+    check(target.suffix.lower() == ".zip", "请使用 .zip 后缀")
     check(not target.exists() and not target.is_symlink(), f"文件已存在，请换路径 {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     return target
 
 
-def download(target, expected=None):
+def download(target, expected):
     def write(response):
         kind = response.headers.get_content_type()
-        is_zip = target.suffix.lower() == ".zip"
-        check(
-            kind == "application/octet-stream"
-            or (kind == "application/zip" if is_zip else kind.startswith("audio/")),
-            f"返回类型异常 {kind}",
-        )
+        check(kind in ("application/octet-stream", "application/zip"), f"返回类型异常 {kind}")
         length = response.getheader("Content-Length")
         with target.open("xb") as output:
             try:
                 first = response.read(65536)
-                check(first, "输出为空")
-                if is_zip:
-                    check(first.startswith(b"PK\x03\x04"), "结果不是 ZIP 序列包")
-                if target.suffix.lower() == ".mp3":
-                    check(
-                        first.startswith(b"ID3")
-                        or (len(first) >= 2 and first[0] == 255 and first[1] & 224 == 224),
-                        "返回内容不是 MP3",
-                    )
+                check(first.startswith(b"PK\x03\x04"), "结果不是 ZIP 序列包")
                 output.write(first)
                 while block := response.read(1024 * 1024):
                     output.write(block)
@@ -148,7 +120,10 @@ def extract_frames(zip_path, folder):
                 continue
             name = Path(member.filename).name
             check(
-                name == member.filename and name.lower().endswith(".png") and "/" not in name and "\\" not in name,
+                name == member.filename
+                and name.lower().endswith(".png")
+                and "/" not in name
+                and "\\" not in name,
                 f"压缩包内存在非法条目 {member.filename}",
             )
             out = dest / name
@@ -160,22 +135,15 @@ def extract_frames(zip_path, folder):
     return {"extract_dir": str(dest), "frames": count}
 
 
-def settings():
-    check(CONFIG.is_file(), f"请先运行 setup 配置 {CONFIG}")
-    data = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
-    check(
-        isinstance(data, dict) and all(isinstance(data.get(k), dict) for k in ("tts", "render")),
-        f"请检查配置 {CONFIG}",
-    )
-    if not data["tts"].get("url"):
-        data["tts"]["url"] = DEFAULT_TTS_URL
-    if not data["render"].get("url"):
-        data["render"]["url"] = DEFAULT_FARM_URL
-    return data
-
-
 def render_settings():
-    return settings()["render"] if CONFIG.is_file() else dict(RENDER_DEFAULTS, url=DEFAULT_FARM_URL)
+    if not CONFIG.is_file():
+        return dict(RENDER_DEFAULTS, url=DEFAULT_FARM_URL)
+    data = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    check(isinstance(data, dict) and isinstance(data.get("render"), dict), f"请检查配置 {CONFIG}")
+    farm = RENDER_DEFAULTS | data["render"]
+    if not farm.get("url"):
+        farm["url"] = DEFAULT_FARM_URL
+    return farm
 
 
 def save_settings(data):
@@ -191,60 +159,6 @@ def save_settings(data):
     print(f"配置已保存至 {CONFIG}")
 
 
-def choose(label, rows, key, default=None, custom=False):
-    print(f"\n{label}")
-    for i, row in enumerate(rows, 1):
-        info = row.get("labels", {})
-        print(i, row.get("name") or row.get("label"), info.get("gender", ""), info.get("description", ""))
-    while True:
-        tip = "编号或音色 ID" if custom else "编号"
-        value = input(tip + (f" [{default or '自动'}]" if default is not None else "") + " > ").strip()
-        if not value and default is not None:
-            return default
-        if value.isdecimal() and 1 <= int(value) <= len(rows):
-            return rows[int(value) - 1][key]
-        if custom and value and not value.isdecimal():
-            return value
-        print("请选择列表中的编号")
-
-
-def ask(label, previous=""):
-    return input(f"{label} [{previous}] > ").strip() or str(previous)
-
-
-def number(label, current, lo=0, hi=1):
-    while True:
-        try:
-            val = float(ask(f"{label} ({lo}–{hi})", current))
-            if lo <= val <= hi:
-                return val
-        except ValueError:
-            pass
-        print("请输入范围内的数字")
-
-
-def voice_params(options):
-    model = options["model_id"]
-    keys = ["model_id", "voice_id", "output_format", "stability"]
-    if model != WEB3:
-        keys.append("similarity_boost")
-    if model not in (WEB3, WEB4):
-        keys.extend(("speed", "style", "use_speaker_boost"))
-    if options["language_code"]:
-        check(re.fullmatch("[a-z]{2}", options["language_code"]), "语言代码应为两个小写字母")
-        keys.append("language_code")
-    for key in ("stability", "similarity_boost", "speed", "style"):
-        if key in keys:
-            lo, hi = (0.7, 1.2) if key == "speed" else (0, 1)
-            check(
-                type(options[key]) in (float, int) and lo <= options[key] <= hi,
-                f"{key} 应为 {lo}–{hi} 的数字",
-            )
-    check(isinstance(options["use_speaker_boost"], bool), "use_speaker_boost 应为布尔值")
-    check(options["voice_id"].strip() and model.strip(), "请先选择音色与模型")
-    return {k: options[k] for k in keys}
-
-
 def override(options, args):
     return {
         k: getattr(args, k, None) if getattr(args, k, None) is not None else v for k, v in options.items()
@@ -252,114 +166,37 @@ def override(options, args):
 
 
 def setup(args):
-    old = settings() if CONFIG.is_file() else {"tts": {}, "render": {}}
-    tts = dict(VOICE_DEFAULTS, voice_id="", model_id="") | old["tts"]
-    farm = RENDER_DEFAULTS | old["render"]
-    interactive = not args.non_interactive
-    print("漫哚内网工具 · 内网服务可能将文本和场景转发至云端，请使用可信服务。")
-    for service, label, url, default_url in (
-        (tts, "TTS", args.tts_url, DEFAULT_TTS_URL),
-        (farm, "Blender", args.farm_url, DEFAULT_FARM_URL),
-    ):
-        prev = url or service.get("url") or default_url
-        service["url"] = base(ask(label + " 内网地址或文档链接", prev) if (interactive and args.ask_urls) else prev)
-        if interactive and not args.ask_urls:
-            print(f"{label} 服务地址: {service['url']}")
-    meta = request(tts["url"], "/api/models")
-    voices = request(tts["url"], "/api/voices")["voices"]
-    tts = override(tts, args)
-    default_model = tts["model_id"] or meta.get("default_model") or ""
-    if interactive:
-        tts["voice_id"] = choose("默认音色", voices, "voice_id", tts["voice_id"] or None, True)
-        tts["model_id"] = choose("合成模型", meta["models"], "id", default_model or None)
-        tts["language_code"] = choose("语言", meta["languages"], "code", tts["language_code"])
-        tts["output_format"] = choose("音频格式", meta["output_formats"], "id", tts["output_format"])
-        tts["stability"] = number("稳定度", tts["stability"])
-        if tts["model_id"] != WEB3:
-            tts["similarity_boost"] = number("相似度", tts["similarity_boost"])
-        if tts["model_id"] not in (WEB3, WEB4):
-            tts["speed"] = number("语速", tts["speed"], 0.7, 1.2)
-            tts["style"] = number("风格强度", tts["style"])
-            tts["use_speaker_boost"] = choose(
-                "清晰度增强",
-                [{"label": "开启", "value": True}, {"label": "关闭", "value": False}],
-                "value",
-                tts["use_speaker_boost"],
-            )
-    elif not tts["model_id"] and default_model:
-        tts["model_id"] = default_model
-    for voice in voices:
-        if voice["name"].casefold() == tts["voice_id"].casefold():
-            tts["voice_id"] = voice["voice_id"]
-            break
-    check(tts["model_id"] in [m["id"] for m in meta["models"]], "请选择服务支持的模型")
-    check(tts["output_format"] in [f["id"] for f in meta["output_formats"]], "服务不支持此格式")
-    show(voice_params(tts))
-    save_settings({"tts": tts, "render": farm})
+    farm = render_settings()
+    url = args.farm_url or farm["url"]
+    print("漫哚内网工具 · 渲染农场可能将场景转发至云端，请使用可信服务。")
+    if args.ask_urls and not args.non_interactive:
+        url = input(f"Blender 农场内网地址或文档链接 [{url}] > ").strip() or url
+    farm["url"] = base(url)
+    print(f"Blender 渲染农场地址为 {farm['url']}")
+    save_settings({"render": farm})
 
 
-def doctor(data):
-    result = {}
-    for name, opts in data.items():
-        try:
-            url = opts["url"]
-            if name == "tts":
-                choices = request(url, "/api/voices")["voices"]
-                meta = request(url, "/api/models")
-                params = voice_params(VOICE_DEFAULTS | opts)
-                check(any(m["id"] == params["model_id"] for m in meta["models"]), "当前模型不可用")
-                check(
-                    any(f["id"] == params["output_format"] for f in meta["output_formats"]), "当前格式不可用"
-                )
-                voice = next(
-                    (v["name"] for v in choices if opts["voice_id"] in (v["voice_id"], v["name"])),
-                    "自定义音色，未验证",
-                )
-                result[name] = {
-                    "ok": True,
-                    "voice": voice,
-                    "model": params["model_id"],
-                    "format": params["output_format"],
-                    "voices": len(choices),
-                }
-            elif name == "render":
-                pool = request(url, "/v1/pool")
-                payload = b"render-farm-probe-v1"
-                test = request(url, "/v1/check", payload)
-                check(
-                    test.get("ok")
-                    and test["bytes"] == len(payload)
-                    and test.get("sha256") == hashlib.sha256(payload).hexdigest(),
-                    "传输检查失败",
-                )
-                result[name] = {
-                    "ok": True,
-                    "nodes": pool["nodes"],
-                    "queue": pool["queue"],
-                    "probe_bytes": test["bytes"],
-                }
-        except ERRORS as error:
-            result[name] = {"ok": False, "error": str(error)}
-    show(result)
-    return int(not all(v["ok"] for v in result.values()))
-
-
-def speak(args, opts):
-    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8-sig")
-    check(text.strip() and len(text) <= 5000, "文本应为 1–5000 字符")
-    settings = override(VOICE_DEFAULTS | opts, args)
-    params = voice_params(settings)
-    for key in VOICE_DEFAULTS:
-        if getattr(args, key, None) is not None and key not in params and key != "language_code":
-            raise ValueError(f"该模型不支持 {key}")
-    ext = params["output_format"].split("_")[0]
-    check(ext in ("mp3", "ulaw", "pcm"), "不支持的音频格式")
-    target = destination(args.output, ext)
-    if args.dry_run:
-        show(dict(params, characters=len(text), path=str(target)))
-        return
-    params.update(text=text, endpoint_mode="auto", response_format="audio")
-    show(request(opts["url"], "/api/tts", params, save=download(target), timeout=300))
+def doctor(url):
+    try:
+        pool = request(url, "/v1/pool")
+        payload = b"render-farm-probe-v1"
+        test = request(url, "/v1/check", payload)
+        check(
+            test.get("ok")
+            and test["bytes"] == len(payload)
+            and test.get("sha256") == hashlib.sha256(payload).hexdigest(),
+            "传输检查失败",
+        )
+        result = {
+            "ok": True,
+            "nodes": pool["nodes"],
+            "queue": pool["queue"],
+            "probe_bytes": test["bytes"],
+        }
+    except ERRORS as error:
+        result = {"ok": False, "error": str(error)}
+    show({"render": result})
+    return int(not result["ok"])
 
 
 def render_params(args, opts):
@@ -459,7 +296,7 @@ def jobs(args, opts):
                 }
             )
         if args.output:
-            destination(args.output, "zip")
+            destination(args.output)
         job_id = submit(path, params, url, queue=args.queue)
         if args.no_wait:
             return
@@ -471,7 +308,7 @@ def jobs(args, opts):
         return show(request(url, path, method="DELETE"))
     if args.command == "status":
         return show(request(url, path))
-    target = destination(args.output, "zip")
+    target = destination(args.output)
     deadline = time.monotonic() + args.wait
     step = 1
     while True:
@@ -489,42 +326,22 @@ def jobs(args, opts):
         step = min(step * 2, 4)
 
 
-def voice_options(parser):
-    for name, dest in (
-        ("voice", "voice_id"),
-        ("model", "model_id"),
-        ("language", "language_code"),
-        ("format", "output_format"),
-    ):
-        parser.add_argument("--" + name, dest=dest)
-    for name in ("stability", "similarity-boost", "speed", "style"):
-        parser.add_argument("--" + name, type=float)
-    parser.add_argument("--speaker-boost", dest="use_speaker_boost", action=argparse.BooleanOptionalAction)
-
-
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="漫哚内网工具")
+    parser = argparse.ArgumentParser(description="漫哚内网工具 · Blender 渲染农场")
     commands = parser.add_subparsers(dest="command", required=True)
-    wizard = commands.add_parser("setup", help="设置或修改本机默认值")
-    wizard.add_argument("--non-interactive", action="store_true")
-    wizard.add_argument("--ask-urls", action="store_true", help="交互修改默认服务地址")
-    wizard.add_argument("--tts-url")
-    wizard.add_argument("--farm-url")
-    voice_options(wizard)
-    for name in ("voices", "models"):
-        commands.add_parser(name).add_argument("--tts-url")
-    commands.add_parser("doctor", help="检查内网连接，避免实际合成和渲染")
-    speech = commands.add_parser("tts", help="生成配音")
-    voice_options(speech)
-    src = speech.add_mutually_exclusive_group(required=True)
-    src.add_argument("--text")
-    src.add_argument("--file")
-    speech.add_argument("-o", "--output", required=True)
-    speech.add_argument("--dry-run", action="store_true")
+    wizard = commands.add_parser("setup", help="设置本机渲染农场地址", allow_abbrev=False)
+    wizard.add_argument("--non-interactive", action="store_true", help="跳过地址询问")
+    wizard.add_argument("--ask-urls", action="store_true", help="交互修改渲染农场地址")
+    wizard.add_argument("--farm-url", help="渲染农场内网地址或文档链接")
+    commands.add_parser("doctor", help="检查农场节点和数据传输，不提交渲染任务")
     commands.add_parser("pool", help="查看在线 GPU")
     commands.add_parser("jobs", help="最近任务")
-    for name in ("status", "cancel", "result"):
-        sub = commands.add_parser(name)
+    for name, help_text in (
+        ("status", "查看任务状态"),
+        ("cancel", "取消指定任务"),
+        ("result", "下载已提交任务的 PNG 序列 ZIP"),
+    ):
+        sub = commands.add_parser(name, help=help_text)
         sub.add_argument("id")
         if name == "result":
             sub.add_argument("-o", "--output", required=True)
@@ -545,7 +362,7 @@ def main(argv=None):
     render.add_argument("--gpu", choices=GPU_CHOICES, help="由主控服务统一调度，无需指定")
     render.add_argument("--engine", choices=("cycles", "eevee", "workbench"))
     render.add_argument("--camera", help="明确指定固定机位时使用，默认沿用工程相机切换")
-    render.add_argument("--frame", type=int, help="连渲起始帧（必须与 --frame-end 同时使用；省略则整镜头连渲）")
+    render.add_argument("--frame", type=int, help="连渲起始帧（与 --frame-end 同时使用，默认渲染完整场景）")
     render.add_argument("--frame-end", type=int, help="连渲结束帧（必须与 --frame 同时使用）")
     render.add_argument("--frame-step", type=int, help="连渲步长（1–100，默认 1）")
     for name in ("samples", "width", "height", "scale", "seed"):
@@ -555,14 +372,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "setup":
         return setup(args)
-    if args.command in ("voices", "models"):
-        url = args.tts_url or (settings()["tts"]["url"] if CONFIG.is_file() else DEFAULT_TTS_URL)
-        return show(request(url, "/api/" + args.command))
+    farm = render_settings()
     if args.command == "doctor":
-        return doctor(settings())
-    if args.command == "tts":
-        return speak(args, settings()["tts"])
-    return jobs(args, render_settings())
+        return doctor(farm["url"])
+    return jobs(args, farm)
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = "eleven_v4_exp_baseref_pi"
 PNG = b"\x89PNG\r\n\x1a\nfixture"
 
 
@@ -39,13 +39,6 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.calls.append((self.command, url.path, parse_qs(url.query), body))
         routes = {
-            "/api/voices": {"voices": [{"name": "Voice A", "voice_id": "test-voice"}]},
-            "/api/models": {
-                "default_model": MODEL,
-                "models": [{"id": MODEL, "name": "V4"}],
-                "languages": [{"code": "", "label": "自动"}],
-                "output_formats": [{"id": "mp3_44100_128", "label": "MP3"}],
-            },
             "/v1/pool": {
                 "nodes": [
                     {"gpu": "LOCAL", "kinds": ["blender"], "busy": False},
@@ -55,11 +48,13 @@ class Handler(BaseHTTPRequestHandler):
             },
             "/v1/check": {"ok": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()},
             "/v1/jobs": {"id": "job-1"} if body else [{"id": "job-1"}],
-            "/v1/jobs/job-1": {"status": "succeeded", "assigned_gpu": "LOCAL", "result_bytes": len(self.server.zip_data)},
+            "/v1/jobs/job-1": {
+                "status": "succeeded",
+                "assigned_gpu": "LOCAL",
+                "result_bytes": len(self.server.zip_data),
+            },
         }
-        if url.path == "/api/tts":
-            content, kind = b"ID3fixture", "audio/mpeg"
-        elif url.path == "/v1/jobs/job-1/result":
+        if url.path == "/v1/jobs/job-1/result":
             content, kind = self.server.zip_data, "application/octet-stream"
         elif url.path in routes:
             content, kind = json.dumps(routes[url.path]).encode(), "application/json"
@@ -95,14 +90,9 @@ class ClientTests(unittest.TestCase):
         self.script = self.home / "codex/skills/manduo-lan/scripts/manduo.py"
         self.config = self.home / ".config/manduo-lan/config.json"
         self.server.zip_data = ZIP
-        self.call(
-            "--tts-url",
-            self.url + "/docs",
-            "--farm-url",
-            self.url,
-            install=True,
-            stdin="1\n1\n\n\n0.42\n0.65\n",
-        )
+        self.server.calls.clear()
+        self.call("--farm-url", self.url, install=True)
+        self.install_calls = self.server.calls.copy()
         self.server.calls.clear()
         (self.home / "测试.blend").write_bytes(b"BLENDER-test")
 
@@ -128,28 +118,76 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result.returncode != 0, fail, result.stdout + result.stderr)
         return result.stdout
 
-    def test_wizard_and_voice(self):
-        original = self.config.read_bytes()
-        self.assertEqual(json.loads(original)["tts"]["voice_id"], "test-voice")
-        self.call("tts", "--text", "中文", "--stability", "0.33", "-o", "a.mp3")
-        self.assertEqual((self.home / "a.mp3").read_bytes(), b"ID3fixture")
+    def test_render_only_install(self):
         self.assertEqual(
-            json.loads(self.server.calls[-1][-1]),
-            {
-                "text": "中文",
-                "voice_id": "test-voice",
-                "model_id": MODEL,
-                "output_format": "mp3_44100_128",
-                "stability": 0.33,
-                "similarity_boost": 0.65,
-                "endpoint_mode": "auto",
-                "response_format": "audio",
-            },
+            json.loads(self.config.read_bytes()),
+            {"render": {"url": self.url, "engine": "cycles", "samples": 32}},
         )
-        self.assertEqual(original, self.config.read_bytes())
-        self.call("tts", "--text", "中文", "-o", "a.mp3", fail=True)
-        self.call("tts", "--text", "中文", "--speed", "1.1", "-o", "b.mp3", fail=True)
-        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual(
+            self.install_calls,
+            [("GET", "/v1/pool", {}, b""), ("POST", "/v1/check", {}, b"render-farm-probe-v1")],
+        )
+
+    def test_install_help_has_no_side_effects(self):
+        self.script.unlink()
+        original = self.config.read_bytes()
+        help_text = self.call("--help", install=True)
+        self.assertIn("--farm-url", help_text)
+        self.assertFalse(self.script.exists())
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertFalse(self.server.calls)
+
+    def test_install_environment(self):
+        self.call("setup", "--farm-url", "http://127.0.0.1:1")
+        with patch.dict(os.environ, MANDUO_FARM_URL=self.url, MANDUO_TTS_URL=self.url):
+            self.call(install=True)
+        self.assertEqual(self.server.calls, self.install_calls)
+        with patch.dict(os.environ, MANDUO_FARM_URL="http://127.0.0.1:1"):
+            self.call(f"--farm-url={self.url}", install=True)
+        self.assertEqual(json.loads(self.config.read_bytes())["render"]["url"], self.url)
+
+    def test_legacy_config(self):
+        render = {"url": self.url, "engine": "eevee", "samples": 24}
+        original = json.dumps({"tts": {"url": self.url}, "render": render}).encode()
+        self.config.write_bytes(original)
+        report = json.loads(self.call("doctor"))
+        self.assertEqual(set(report), {"render"})
+        self.assertTrue(report["render"]["ok"])
+        self.assertEqual(report["render"]["probe_bytes"], 20)
+        self.assertEqual(self.server.calls, self.install_calls)
+        self.assertEqual(self.config.read_bytes(), original)
+
+        self.server.calls.clear()
+        self.call("setup", "--non-interactive")
+        self.assertEqual(json.loads(self.config.read_bytes()), {"render": render})
+        self.assertFalse(self.server.calls)
+
+    def test_removed_commands(self):
+        for command in ("tts", "voices", "models"):
+            with self.subTest(command=command):
+                self.call(command, "--help", fail=True)
+        self.call("setup", "--tts-url", self.url, fail=True)
+        self.assertFalse(self.server.calls)
+
+    def test_no_config_preview_and_setup(self):
+        self.config.unlink()
+        preview = json.loads(self.call("render", "测试.blend", "--dry-run"))
+        self.assertFalse(self.config.exists())
+        self.call("setup")
+        config = json.loads(self.config.read_bytes())
+        self.assertEqual(set(config), {"render"})
+        self.assertEqual(config["render"]["engine"], preview["params"]["engine"])
+        self.assertEqual(config["render"]["samples"], preview["params"]["samples"])
+        self.assertTrue(config["render"]["url"])
+        self.assertFalse(self.server.calls)
+
+    def test_pool_and_cancel(self):
+        self.assertEqual(len(json.loads(self.call("pool"))["nodes"]), 2)
+        self.call("cancel", "job-1")
+        self.assertEqual(
+            self.server.calls,
+            [("GET", "/v1/pool", {}, b""), ("DELETE", "/v1/jobs/job-1", {}, b"")],
+        )
 
     def test_render(self):
         # Even if legacy config.json still has "frame": 1, default render submits whole-scene all_frames=true.
@@ -185,7 +223,9 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(self.call("jobs")), [{"id": "job-1"}])
 
         # Frame-range rendering requires both --frame and --frame-end
-        self.call("render", "测试.blend", "--frame", "1", "--frame-end", "10", "--frame-step", "2", "--no-wait")
+        self.call(
+            "render", "测试.blend", "--frame", "1", "--frame-end", "10", "--frame-step", "2", "--no-wait"
+        )
         _, _, range_params, _ = self.server.calls[-1]
         self.assertEqual(range_params["frame"], ["1"])
         self.assertEqual(range_params["frame_end"], ["10"])
@@ -258,9 +298,7 @@ class ClientTests(unittest.TestCase):
         self.call("render", "测试.blend", "-o", "single.png", fail=True)
         self.call("render", "测试.blend", "--width", "22", "--no-wait", fail=True)
         self.call("render", "测试.blend", "--engine", "eevee", "--denoise", "--no-wait", fail=True)
-        self.call("models", "--tts-url", "http://203.0.113.1", fail=True)
-        self.call("tts", "--text", "test", "--dry-run", "-o", "x.mp3")
-        self.assertFalse(self.server.calls)
+        self.call("setup", "--farm-url", "http://203.0.113.1", fail=True)
         self.call("render", "测试.blend", "--gpu", "L4", "--no-wait", fail=True)
         self.call("render", "测试.blend", "--gpu", "LOCAL", "--no-wait", fail=True)
         self.assertFalse(self.server.calls)
@@ -268,36 +306,19 @@ class ClientTests(unittest.TestCase):
     def test_ask_urls_override(self):
         self.call(
             "--ask-urls",
-            "--tts-url",
-            self.url,
             "--farm-url",
-            self.url,
+            "http://127.0.0.1:1",
             install=True,
-            stdin=f"{self.url}/docs\n{self.url}\n1\n1\n\n\n0.5\n0.75\n",
+            stdin=f"{self.url}/docs\n",
         )
         cfg = json.loads(self.config.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["tts"]["url"], self.url)
         self.assertEqual(cfg["render"]["url"], self.url)
 
-    def test_coordinator_managed_dispatch_and_default_model(self):
+    def test_coordinator_managed_dispatch(self):
         self.call("render", "测试.blend", "-o", "local.zip")
         self.assertEqual((self.home / "local.zip").read_bytes(), ZIP)
         _, _, params, _ = self.server.calls[1]
         self.assertNotIn("gpu", params)
-        self.config.unlink()
-        self.call(
-            "--non-interactive",
-            "--tts-url",
-            self.url,
-            "--farm-url",
-            self.url,
-            "--voice",
-            "Voice A",
-            install=True,
-        )
-        cfg = json.loads(self.config.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["tts"]["model_id"], MODEL)
-        self.assertEqual(cfg["tts"]["voice_id"], "test-voice")
 
 
 if __name__ == "__main__":
