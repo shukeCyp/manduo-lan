@@ -420,7 +420,7 @@ def scene_request(args, opts):
         path.is_file() and path.suffix.lower() == ".blend" and len(path.name) <= 140,
         "需要一个文件名不超过 140 字符的 .blend 文件",
     )
-    check(0 < path.stat().st_size <= 1024**3, "场景为空或超过 1 GiB")
+    check(0 < path.stat().st_size <= 32 * 1024**3, "场景为空或超过 32 GiB")
     return path, dict(render_params(args, opts), name=path.name)
 
 
